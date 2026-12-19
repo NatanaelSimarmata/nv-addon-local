@@ -1,0 +1,37 @@
+{
+  "port": 8787,
+  "host": "0.0.0.0",
+  "public_base": "",
+  "token": "",
+  "roots": [
+    {
+      "name": "Master",
+      "path": "/mnt/musik/master"
+    }
+  ],
+  "webdav": [
+    {
+      "name": "NAS",
+      "url": "http://192.168.1.10:5006/music",
+      "user": "nama",
+      "pass": "sandi",
+      "verify_tls": true,
+      "depth": 3
+    }
+  ],
+  "smb": [],
+  "index_ext": [
+    ".flac",
+    ".wav",
+    ".aiff",
+    ".aif",
+    ".dsf",
+    ".dff",
+    ".m4a",
+    ".mp3",
+    ".ogg",
+    ".opus"
+  ],
+  "lossless_first": true,
+  "rescan_minutes": 15
+}
