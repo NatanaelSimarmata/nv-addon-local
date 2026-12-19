@@ -1,7 +1,7 @@
 {
   "id": "nv.novarion.addon.local",
   "name": "Lokal, WebDAV & SMB (Master)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "NovarioN",
   "description": "Jalur satu-satunya untuk Extreme Hi-Res & Impossible Master: berkas master milik pengguna.",
   "resources": [

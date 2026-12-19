@@ -7,6 +7,8 @@
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -24,6 +26,9 @@ import xml.etree.ElementTree as ET
 
 NAME = "Lokal, WebDAV & SMB (Master)"
 UA = "nv-addon/1.0 (NovarioN)"
+
+# Host header tidak dipercaya mentah: hanya bentuk host/IP + port opsional dipakai.
+HOST_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]{1,100}(?::\d{1,5})?$")
 
 CLS = ["low", "high", "lossless", "hires", "master"]
 CLS_LABEL = {
@@ -78,6 +83,62 @@ def load_cfg(path=None):
 def _cfg_get(k, d=None):
     v = CFG.get(k)
     return d if v is None else v
+
+
+# --------------------------------------------------- tiket akses berkas
+def _ticket_make(secret, tid, minutes=None):
+    """Tiket singkat untuk satu id: token tetap TIDAK pernah masuk URL.
+
+    URL berkas yang dikirim ke NovarioN bisa tercatat di log/perantara, jadi
+    yang ditempel di URL hanya tiket sementara (HMAC), bukan token tetap.
+    """
+    if not secret:
+        return ""
+    exp = int(time.time()) + int(minutes or CFG.get("ticket_minutes", 15)) * 60
+    mac = hmac.new(secret.encode("utf-8"),
+                   ("%s|%d" % (tid, exp)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return "%d.%s" % (exp, mac)
+
+
+def _ticket_ok(secret, tid, k):
+    if not (secret and k and "." in k):
+        return False
+    exp, _sep, mac = k.partition(".")
+    if not exp.isdigit() or int(exp) < int(time.time()):
+        return False
+    want = hmac.new(secret.encode("utf-8"),
+                    ("%s|%s" % (tid, exp)).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(mac, want)
+
+
+def _access_qs(eid):
+    """Query akses untuk URL berkas: tiket singkat, bukan token tetap."""
+    tok = (CFG.get("token") or "").strip()
+    if not tok:
+        return ""
+    return "?k=" + urllib.parse.quote(_ticket_make(tok, eid))
+
+
+def _cd_value(name, kind="inline"):
+    """Content-Disposition aman: tanpa CR/LF/kutip liar, + filename* RFC 5987."""
+    base = os.path.basename(str(name or "")) or "audio"
+    safe = re.sub(r"[^A-Za-z0-9._\- ]", "_", base)[:120] or "audio"
+    return "%s; filename=\"%s\"; filename*=UTF-8''%s" % (kind, safe, urllib.parse.quote(base, safe=""))
+
+
+def _cache_put(cache, lock, key, val, ttl=None, maxn=None):
+    """Simpan ke cache dengan TTL + batas jumlah entri (yang terlama dibuang)."""
+    ttl = float(ttl if ttl is not None else CFG.get("cache_ttl_minutes", 30) * 60)
+    maxn = int(maxn if maxn is not None else CFG.get("cache_max", 300))
+    now = time.time()
+    with lock:
+        cache[key] = (now, val)
+        for k in [k for k, v in list(cache.items()) if now - v[0] > ttl]:
+            cache.pop(k, None)
+        if len(cache) > maxn:
+            for k in sorted(cache, key=lambda k: cache[k][0])[:len(cache) - maxn]:
+                cache.pop(k, None)
+    return val
 
 
 # ------------------------------------------------------------------ probe header
@@ -589,9 +650,16 @@ def _ub64(s):
 
 DEFAULTS = {
     "port": 8080,
-    "host": "0.0.0.0",
+    # Bind default 127.0.0.1 (hanya komputer ini). Untuk dipakai HP di jaringan
+    # rumah, ubah jadi "0.0.0.0" di config.json - itu keputusan sadar pengguna.
+    "host": "127.0.0.1",
     "public_base": "",
     "token": "",
+    "allow_query_token": True,
+    "trust_forwarded_host": False,
+    "ticket_minutes": 15,
+    "cache_max": 300,
+    "cache_ttl_minutes": 30,
     "max_tracks": 25,
     "config": "config.json",
     "http_timeout": 12,
@@ -609,13 +677,74 @@ class Handler(BaseHTTPRequestHandler):
         log("http", self.address_string(), fmt % args)
 
     def base(self):
+        """Base URL untuk URL yang dikirim ke NovarioN.
+
+        Host dari header TIDAK dipercaya mentah: hanya bentuk host/IP + port
+        yang sah dipakai. X-Forwarded-Host hanya bila trust_forwarded_host=true
+        (atau public_base diisi).
+        """
         pb = (CFG.get("public_base") or "").strip()
         if pb:
             return pb.rstrip("/")
-        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ("127.0.0.1:%d" % CFG["port"])
-        if not host.startswith("http"):
-            host = "http://" + host
-        return host.rstrip("/")
+        cand = ""
+        if CFG.get("trust_forwarded_host"):
+            cand = (self.headers.get("X-Forwarded-Host") or "").split(",")[0]
+        if not cand:
+            cand = self.headers.get("Host") or ""
+        cand = cand.strip()
+        if not HOST_RE.match(cand):
+            cand = "127.0.0.1:%d" % int(CFG.get("port", 8080))
+        scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https" else "http"
+        return "%s://%s" % (scheme, cand.rstrip("/"))
+
+    # --------------------------------------------------------- token & tiket
+    SENS_PREFIX = ("/stream/", "/file/", "/dav/", "/raw/", "/debug/")
+    SENS_EXACT = ("/search", "/health", "/stats", "/rescan", "/reindex", "/selftest",
+                  "/cache", "/qz-selftest", "/qz-verify", "/qz-signcheck",
+                  "/ov-selftest", "/au-selftest")
+
+    def _hdr_token(self):
+        """Token dari header (cara utama): X-Addon-Token atau Authorization: Bearer."""
+        t = (self.headers.get("X-Addon-Token") or "").strip()
+        if t:
+            return t
+        a = (self.headers.get("Authorization") or "").strip()
+        if a.lower().startswith("bearer "):
+            return a[7:].strip()
+        return ""
+
+    def need_token(self, path):
+        """Rute yang menuntut token bila CFG['token'] diisi."""
+        if path.startswith(self.SENS_PREFIX):
+            return True
+        return (path.rstrip("/") or "/") in self.SENS_EXACT
+
+    def tok_ok(self, query=None, allow_ticket=False, tid=None):
+        """True bila token belum diisi, atau cocok (perbandingan waktu tetap).
+
+        Header diutamakan; parameter query hanya untuk kompatibilitas NovarioN
+        (protokol addon hanya bisa menambah parameter query) dan bisa dimatikan
+        lewat allow_query_token=false. Tiket singkat dipakai untuk URL berkas.
+        """
+        want = (CFG.get("token") or "").strip()
+        if not want:
+            return True
+        got = self._hdr_token()
+        if not got and CFG.get("allow_query_token", True):
+            got = ((query or {}).get("token") or "").strip()
+        if got and hmac.compare_digest(got, want):
+            return True
+        if allow_ticket and tid and _ticket_ok(want, tid, (query or {}).get("k")):
+            return True
+        return False
+
+    def _file_id_from_path(self, path):
+        """Id pada URL berkas (/file/, /dav/, /raw/) untuk validasi tiket."""
+        for pre in ("/file/", "/dav/", "/raw/"):
+            if path.startswith(pre):
+                return urllib.parse.unquote(path[len(pre):])
+        return None
+
 
     def send_json(self, obj, code=200, extra=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -643,6 +772,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(u.path)
         query = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
         t0 = time.time()
+        # Rute sensitif menuntut token bila CFG["token"] diisi (header diutamakan).
+        # URL berkas boleh memakai tiket singkat (token tetap tidak pernah ke URL).
+        if self.need_token(path):
+            fid = self._file_id_from_path(path)
+            if not self.tok_ok(query, allow_ticket=bool(fid), tid=fid):
+                return self.err(401, "token/tiket salah atau belum diisi")
         try:
             if path in ("/", "/index.html"):
                 self.send_json({"addon": NAME, "manifest": "/manifest.json",
@@ -658,8 +793,6 @@ class Handler(BaseHTTPRequestHandler):
                 st.update(prov_stats() or {})
                 self.send_json(st)
             elif path == "/search":
-                if CFG.get("token") and query.get("token") != CFG["token"]:
-                    return self.err(401, "token salah")
                 q = (query.get("q") or query.get("title") or "").strip()
                 quality = query.get("quality") or "master"
                 if quality not in CLS:
@@ -696,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             note_err("route %s: %r" % (path, e))
             try:
-                self.err(500, str(e))
+                self.err(500, "kesalahan internal addon; detail ada di log server")
             except Exception:
                 pass
 
@@ -736,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if download_name:
-            self.send_header("Content-Disposition", 'inline; filename="%s"' % download_name)
+            self.send_header("Content-Disposition", _cd_value(download_name))
         self.end_headers()
         if self.command == "HEAD":
             return
@@ -780,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log("relay gagal", str(url)[:120], repr(e))
             try:
-                self.err(502, "relay gagal: %r" % e)
+                self.err(502, "relay gagal; detail ada di log server")
             except Exception:
                 pass
 
@@ -1179,8 +1312,7 @@ def _track(e, base, kind="search"):
         artist, title = a, t
     if not title:
         title = e["name"]
-    url = "%s/file/%s%s" % (base.rstrip("/"), e["id"],
-                            ("?token=" + urllib.parse.quote(CFG["token"]) if CFG.get("token") else ""))
+    url = "%s/file/%s%s" % (base.rstrip("/"), e["id"], _access_qs(e["id"]))
     t = {
         "id": e["id"],
         "title": title,
@@ -1226,29 +1358,34 @@ def prov_stats():
 
 
 def prov_search(q, quality, want, query, base):
+    """Skor relevansi asli ikut dikirim.
+
+    Sebelum v1.1.0 nilai _score selalu 1.0, sehingga urutan hasil yang dilihat
+    NovarioN (yang mengurutkan berdasarkan _score) tidak sesuai relevansi.
+    """
     toks = norm_txt(q).split()
-    rows = []
+    if not toks:
+        return []
     with INDEX_LOCK:
         cur = list(INDEX)
+    rows = []
     for e in cur:
-        info = e.get("info")
-        txt = norm_txt("%s %s" % (e["name"], e.get("label") or ""))
-        sc = 0.0
-        if toks:
-            sc = sum(1 for t in toks if t in txt) / float(len(toks))
-        if sc <= 0:
+        txt = norm_txt("%s %s %s" % (e["name"], e.get("label") or "",
+                                     (e.get("tags") or {}).get("artist") or ""))
+        hit = sum(1 for t in toks if t in txt)
+        if hit <= 0:
             continue
-        rows.append((sc, e))
-    rows.sort(key=lambda r: (-r[0], -rank(r[1].get("cls"))))
-    sel = [e for sc, e in rows if rank(e.get("cls")) <= want] or [e for sc, e in rows]
-    if CFG.get("lossless_first"):
-        sel.sort(key=lambda e: -rank(e.get("cls")))
+        rows.append((hit / float(len(toks)), e))
+    good = [r for r in rows if rank(r[1].get("cls")) <= want]
+    sel = good or list(rows)
     out = []
-    for e in sel[:int(CFG.get("max_tracks", 25) * 2)]:
+    for sc, e in sorted(sel, key=lambda r: (-r[0], -rank(r[1].get("cls")))):
         t = _track(e, base)
-        t["_score"] = 1.0
+        # tie-break kelas dipakai hanya pada skor yang sama (< 0.01) supaya
+        # urutan relevansi tetap dominan.
+        t["_score"] = (sc + rank(e.get("cls")) * 0.001) if CFG.get("lossless_first") else sc
         out.append(t)
-    return out
+    return out[:int(CFG.get("max_tracks", 25)) * 2]
 
 
 def prov_stream(tid, quality, want, query, base):
@@ -1256,8 +1393,7 @@ def prov_stream(tid, quality, want, query, base):
     if not e:
         return None
     info = _lazy_probe(e)
-    url = "%s/file/%s%s" % (base.rstrip("/"), e["id"],
-                            ("?token=" + urllib.parse.quote(CFG["token"]) if CFG.get("token") else ""))
+    url = "%s/file/%s%s" % (base.rstrip("/"), e["id"], _access_qs(e["id"]))
     cls = e.get("cls")
     return {"url": url, "streamURL": url, "format": fmt_of(info, (e.get("ext") or "audio").lstrip(".").upper(), kbps_of(info)),
             "container": (info or {}).get("container"), "codec": (info or {}).get("codec"),
@@ -1278,7 +1414,8 @@ def _serve_smb(h, e):
     try:
         import smbclient
     except Exception as ex:
-        return h.err(500, "smbclient tidak tersedia: %r" % ex)
+        note_err("smbclient tidak tersedia: %r" % ex)
+        return h.err(500, "smbclient tidak tersedia; detail ada di log server")
     info = e.get("info")
     with smbclient.open_file(e["path"], mode="rb") as f:
         try:
@@ -1300,6 +1437,12 @@ def _serve_smb(h, e):
                 partial = True
             except ValueError:
                 start, end, partial = 0, size - 1, False
+        if start > end or start >= size:
+            h.send_response(416)
+            h.send_header("Content-Range", "bytes */%d" % size)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return True
         length = end - start + 1
         h.send_response(206 if partial else 200)
         h.send_header("Content-Type", mime_of(info))
@@ -1328,8 +1471,8 @@ def prov_routes(h, path, query, head):
         if not e:
             h.err(404, "id tidak dikenal")
             return True
-        if CFG.get("token") and query.get("token") != CFG["token"]:
-            h.err(401, "token salah")
+        if not h.tok_ok(query, allow_ticket=True, tid=e["id"]):
+            h.err(401, "token/tiket salah atau belum diisi")
             return True
         if e.get("source") == "local":
             h.serve_range(e["path"], e.get("info"), e["name"])
@@ -1346,7 +1489,8 @@ def prov_routes(h, path, query, head):
             _rebuild()
             h.send_json({"ok": True, "index_size": len(INDEX), "classes": _class_counts(INDEX)})
         except Exception as ex:
-            h.err(500, "rescan gagal: %r" % ex)
+            note_err("rescan gagal: %r" % ex)
+            h.err(500, "rescan gagal; detail ada di log server")
         return True
     if path.startswith("/debug/"):
         e = IDX_AT.get(path[len("/debug/"):])
@@ -1397,7 +1541,7 @@ def _lan_ips():
 def _parse_args():
     ap = argparse.ArgumentParser(description="Server addon NovarioN: " + NAME)
     ap.add_argument("--port", type=int, help="port HTTP (default dari config.json)")
-    ap.add_argument("--host", help="alamat bind (default 0.0.0.0)")
+    ap.add_argument("--host", help="alamat bind (default 127.0.0.1; pakai 0.0.0.0 untuk jaringan rumah)")
     ap.add_argument("--config", help="lokasi config.json")
     ap.add_argument("--dir", help="folder kerja addon")
     a, _ = ap.parse_known_args()
@@ -1415,9 +1559,13 @@ def main():
         CFG["host"] = a.host
     load_manifest()
     prov_init()
-    host = CFG.get("host", "0.0.0.0")
+    host = CFG.get("host", "127.0.0.1")
     port = int(CFG.get("port", 8080))
     log("mulai", "%s:%d" % (host, port), "| config:", CFG.get("config_path"))
+    if str(host) in ("127.0.0.1", "localhost"):
+        log('catatan: bind lokal. Untuk dipakai dari HP, set "host": "0.0.0.0" di config.json')
+    if not (CFG.get("token") or "").strip():
+        log("catatan: token kosong - siapa pun di jaringan yang sama bisa memakai addon ini")
     log("tempel di NovarioN (Pengaturan > Sumber):")
     for ip in _lan_ips():
         log("   http://%s:%d/manifest.json" % (ip, port))

@@ -32,8 +32,8 @@ secara sah, karena berkasnya memang master milikmu.
 | `webdav` | `[{"name": "NAS", "url": "http://ip:5006/music", "user": "", "pass": "", "verify_tls": true, "depth": 3}]` |
 | `smb` | `[{"host": "192.168.1.20", "share": "music", "path": "flac", "name": "SMB"}]` — butuh `pip install smbclient` |
 | `index_ext` | Ekstensi yang diindeks |
-| `token` | Bila diisi, `/file/*` menuntut `?token=` (addon menambahkannya di `streamURL`) |
-| `public_base` | URL tetap server (mis. `http://192.168.1.5:8787`) bila IP bisa berubah |
+| `token` | Bila diisi, semua rute sensitif menuntut token (header `X-Addon-Token` diutamakan; `?token=` diterima demi NovarioN) |
+| `public_base` | URL tetap server (mis. `http://192.168.1.5:8787`) bila IP bisa berubah atau di belakang reverse proxy |
 | `rescan_minutes` | Interval rescan otomatis (0 = mati) |
 | `insecure_tls` | `true` untuk NAS dengan sertifikat self-signed |
 
@@ -52,6 +52,30 @@ secara sah, karena berkasnya memang master milikmu.
 - WebDAV/SMB **tidak diprobe saat indeks** (agar indeks NAS besar tetap cepat); kelas awal diambil
   dari ekstensi, lalu **diverifikasi saat diminta** (`/stream` memprobe header lewat Range).
 - NAS asli (Synology/QNAP) belum diuji; pengujian memakai server WebDAV mock.
+
+## Keamanan (v1.1.0)
+
+- **Bind default `127.0.0.1`.** Addon hanya menerima koneksi dari komputer yang
+  menjalankannya. Untuk memakai dari HP di jaringan rumah, ubah jadi
+  `"host": "0.0.0.0"` di `config.json` (sadar risiko: perangkat lain di jaringan
+  yang sama juga bisa memakai addon, aktifkan `token` bila jaringan tidak
+  dipercaya).
+- **Rute sensitif menuntut `token`** bila `token` diisi: `/search`, `/stream/{id}`,
+  `/file/`, `/dav/`, `/raw/`, `/debug/`, `/stats`, `/rescan`, `/reindex`,
+  `/health`, `/selftest`. Token dibandingkan dengan `hmac.compare_digest`.
+  Cara utama: header `X-Addon-Token` atau `Authorization: Bearer <token>`.
+  Parameter `?token=` tetap diterima demi kompatibilitas NovarioN (protokol
+  addon hanya bisa menambah parameter query); matikan dengan
+  `"allow_query_token": false`.
+- **URL berkas tidak memuat token tetap.** `streamURL` yang dikirim ke NovarioN
+  memakai tiket sementara (`?k=<exp>.<hmac>`, masa berlaku `ticket_minutes`),
+  jadi token aktif tidak pernah muncul di URL yang tercatat di log/perantara.
+- **Host header tidak dipercaya mentah.** `public_base` kosong + `Host` tidak
+  berbentuk host/port yang sah -> addon memakai `127.0.0.1:<port>`.
+  `X-Forwarded-Host` hanya dipakai bila `"trust_forwarded_host": true`.
+- **Pesan galat tidak bocor.** HTTP 500 mengirim pesan generik; rincian hanya ke log.
+- **`Content-Disposition` di-escape** (tanpa CR/LF/kutip liar).
+- **Cache dibatasi**: `cache_max` entri + TTL (`cache_ttl_minutes`), entri terlama dibuang.
 
 ## Hukum
 
